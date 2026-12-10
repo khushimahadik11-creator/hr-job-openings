@@ -1,11 +1,7 @@
 import json, os, re, requests, datetime, html
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
 # ---------- SETTINGS ----------
-# Company slugs to try. Dead ones are skipped automatically.
-# To add a company: if its careers URL contains greenhouse.io/<name>,
-# lever.co/<name> or ashbyhq.com/<name>, add <name> here.
 CANDIDATES = [
     "gitlab", "remotecom", "remote", "deel", "oyster", "papayaglobal", "multiplier",
     "velocityglobal", "rippling", "lattice", "cultureamp", "15five", "gem", "ashbyhq",
@@ -22,13 +18,25 @@ TITLE_INCLUDE = ["hr", "human resources", "people", "talent", "recruit", "hrbp",
                  "compensation", "benefits", "onboarding", "people ops", "hris",
                  "employee experience", "hr operations"]
 TITLE_EXCLUDE = ["senior", "sr.", "lead", "head", "director", "vp", "manager",
-                 "principal", "chief"]
-REMOTE_HINTS  = ["remote", "anywhere", "worldwide", "apac", "india", "global"]
-BLOCK_HINTS   = ["us only", "united states only", "must reside in the us",
-                 "eu only", "uk only", "work authorization in the us"]
+                 "principal", "chief", "sign up", "talent community", "talent network",
+                 "general application", "future opportunities"]
+
+# Location must contain one of these...
+GOOD_LOC = ["india", "mumbai", "apac", "asia", "anywhere", "worldwide", "global", "any location"]
+# ...and a "Remote" location is rejected if it names one of these regions
+BAD_REGION_RE = (r"\b(us|usa|u\.s\.|uk|canada|united states|united kingdom|europe|emea|latam|"
+                 r"latin america|germany|france|ireland|spain|netherlands|poland|portugal|"
+                 r"australia|new zealand|brazil|mexico|argentina|singapore|japan|north america|"
+                 r"eu|cet|est|pst)\b")
+BLOCK_HINTS = ["us only", "united states only", "must reside in the us", "eu only", "uk only",
+               "work authorization in the us", "located in the united states", "based in the us",
+               "us-based", "authorized to work in the united states", "must be located in the"]
+JUNK_TERMS = {"com", "https", "http", "www", "gt", "lt", "li", "amp", "nbsp", "ul", "br", "div"}
 # ------------------------------
 
-def strip(h): return re.sub("<[^>]+>", " ", h or "")
+def strip(h):
+    h = html.unescape(h or "")            # greenhouse sends escaped HTML
+    return html.unescape(re.sub("<[^>]+>", " ", h))
 
 def get(url):
     r = requests.get(url, timeout=20)
@@ -52,18 +60,26 @@ def ashby(s):
     return [dict(company=s, title=j["title"], location=j.get("location", "") or "",
                  url=j["jobUrl"], desc=j.get("descriptionPlain", "")) for j in d.get("jobs", [])]
 
+def location_ok(loc):
+    l = loc.lower().strip()
+    if "hybrid" in l and "remote" not in l: return False
+    if any(g in l for g in GOOD_LOC): return True
+    if "remote" in l or l == "":
+        return not re.search(BAD_REGION_RE, l)
+    return False                           # a named city like San Francisco or Austin
+
 def relevant(j):
-    t = j["title"].lower(); text = (j["location"] + " " + j["desc"]).lower()
+    t = j["title"].lower(); text = j["desc"].lower()
     if not any(k in t for k in TITLE_INCLUDE) or any(k in t for k in TITLE_EXCLUDE): return False
+    if not location_ok(j["location"]): return False
     if any(b in text for b in BLOCK_HINTS): return False
     if any(int(x) >= 5 for x in re.findall(r"(\d+)\+?\s*(?:years|yrs)", text)): return False
-    return any(h in text for h in REMOTE_HINTS)
+    return True
 
 cv = os.environ["CV_TEXT"]; cvl = cv.lower()
 today = datetime.date.today().isoformat()
 old = {j["url"]: j for j in json.load(open("jobs.json"))} if os.path.exists("jobs.json") else {}
 
-# fetch
 jobs, found = [], {}
 for s in CANDIDATES:
     for name, f in (("greenhouse", greenhouse), ("lever", lever), ("ashby", ashby)):
@@ -72,24 +88,26 @@ for s in CANDIDATES:
         if res is not None:
             found[s] = name; jobs += res; break
 print("Working boards:", found)
-
 jobs = [j for j in jobs if relevant(j)]
 
-# score against CV
+# score: share of the posting's top keywords that already appear in your CV
 if jobs:
-    vec = TfidfVectorizer(stop_words="english", ngram_range=(1, 2))
-    X = vec.fit_transform([cv] + [j["desc"] for j in jobs]); terms = vec.get_feature_names_out()
+    vec = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), min_df=1)
+    X = vec.fit_transform([j["desc"] for j in jobs]); terms = vec.get_feature_names_out()
     for k, j in enumerate(jobs):
-        row = X[k + 1].toarray()[0]
-        j["match"] = min(100, round(cosine_similarity(X[0], X[k + 1])[0][0] * 250))
-        j["missing"] = [terms[i] for i in row.argsort()[::-1][:40] if terms[i] not in cvl][:6]
+        row = X[k].toarray()[0]
+        skip = JUNK_TERMS | set(re.findall(r"[a-z0-9]+", j["company"].lower()))
+        top = [terms[i] for i in row.argsort()[::-1][:60]
+               if not (set(terms[i].split()) & skip)][:30]
+        have = [t for t in top if t in cvl]
+        j["match"] = round(100 * len(have) / max(1, len(top)))
+        j["missing"] = [t for t in top if t not in cvl][:6]
         j["first_seen"] = old.get(j["url"], {}).get("first_seen", today)
         j["desc"] = j["desc"][:4000]
     jobs.sort(key=lambda j: -j["match"])
 
-json.dump(jobs, open("jobs.json", "w"))   # closed postings drop out automatically
+json.dump(jobs, open("jobs.json", "w"))
 
-# build the web page
 rows = ""
 for j in jobs:
     new = "NEW" if j["first_seen"] == today else ""
@@ -103,8 +121,9 @@ open("docs/index.html", "w").write(f"""<!doctype html><meta charset=utf-8>
 <style>body{{font-family:system-ui;margin:20px}}table{{border-collapse:collapse;width:100%}}
 td,th{{border-bottom:1px solid #ddd;padding:8px;text-align:left;font-size:14px;vertical-align:top}}
 th{{background:#f5f5f5}}td:first-child{{color:#c00;font-weight:700}}</style>
-<h2>HR jobs matched to your CV</h2>
-<p>Updated {today} &middot; {len(jobs)} roles &middot; match % is a rough keyword score, not your chance of selection.</p>
+<h2>Remote HR jobs matched to your CV</h2>
+<p>Updated {today} &middot; {len(jobs)} roles &middot; Match = share of the posting's key terms already in your CV
+(30-50% is good for a fresher). Always read the posting to confirm it hires from India.</p>
 <table><tr><th></th><th>Company</th><th>Role</th><th>Location</th><th>Match</th>
-<th>Keywords missing from CV</th><th>Link</th></tr>{rows}</table>""")
+<th>Key terms missing from CV</th><th>Link</th></tr>{rows}</table>""")
 print(len(jobs), "jobs written")
